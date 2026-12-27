@@ -520,18 +520,29 @@ def _play_embedded(video_id):
     c = nfclient.NetflixClient(port=DAEMON_PORT, launcher=_ensure_daemon, code_ver=_code_ver())
     if not c.ensure():
         kodiutils.restore_audio()   # nothing plays: don't leave the 'playing' marker behind
-        kodiutils.notify(kodiutils.localize(30040, 'Not signed in to Netflix - use "Sign in to Netflix" first'))
+        if c.health().get('login'):
+            kodiutils.notify(kodiutils.localize(30040, 'Not signed in to Netflix - use "Sign in to Netflix" first'))
+        elif c.running():
+            kodiutils.notify(kodiutils.localize(30012, 'Netflix is busy - try again'))
+        else:
+            kodiutils.notify(kodiutils.localize(30031, 'Netflix is not ready'))
         return
     try:
         # long timeout: the daemon may first finish a background list update (it runs one
         # request at a time), and a /play that timed out here still plays there
-        c._post('/play', {'videoId': video_id}, timeout=120)
+        err = (c._post('/play', {'videoId': video_id}, timeout=120) or {}).get('err')
+        if err:
+            kodiutils.log('play failed in the daemon: {0}'.format(err))
+            kodiutils.restore_audio()   # nothing plays: no stop will follow
+            kodiutils.notify(kodiutils.localize(
+                30057, 'Could not start the Netflix player: {0}').format(err))
     except Exception as exc:  # noqa
         if 'timed out' in str(exc).lower():
             kodiutils.log('play rpc timed out: {0}; not delegating (the daemon may still play)'.format(exc))
             kodiutils.notify(kodiutils.localize(30012, 'Netflix is busy - try again'))
             return
         kodiutils.log('play rpc failed: {0}; delegating'.format(exc))
+        kodiutils.restore_audio()   # the service can't see a delegated playback stop
         _launch_delegate(video_id)
 
 

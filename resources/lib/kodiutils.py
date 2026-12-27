@@ -35,6 +35,26 @@ def _audio_marker():
     return os.path.join(profile_dir(), 'audio_saved.json')
 
 
+def _restored_marker():
+    return os.path.join(profile_dir(), 'audio_restored.json')
+
+
+# What release_audio() sets while a Netflix title plays. Not audiooutput.passthrough: the
+# user's amplifier depends on it, so the add-on never touches it (user decision). Kodi holds
+# the device only while it plays something or keeps it alive (streamsilence).
+_RELEASED = {'audiooutput.streamsilence': 0, 'audiooutput.guisoundmode': 0,
+             'screensaver.mode': ''}
+
+
+def _get_kodi_setting(key):
+    return (_jsonrpc('Settings.GetSettingValue', {'setting': key}).get('result') or {}).get('value')
+
+
+def _set_kodi_setting(key, value):
+    """True if Kodi took the value."""
+    return _jsonrpc('Settings.SetSettingValue', {'setting': key, 'value': value}).get('result') is True
+
+
 def stop_playback():
     """Stop any video Kodi is itself playing, so the embedded Netflix player isn't
     competing with Kodi for the audio/video device (which otherwise fails -> D7361)."""
@@ -53,8 +73,8 @@ def stop_playback():
 
 def release_audio():
     """Prepare Kodi for embedded playback: (1) free the HDMI audio device — Kodi's
-    passthrough / keep-device-alive hold it exclusively so the player can't open audio
-    and Netflix fails (D7361); (2) silence GUI navigation sounds — each click opens the
+    keep-device-alive holds it exclusively so the player can't open audio and Netflix
+    fails (D7361); passthrough itself stays as the user set it; (2) silence GUI navigation sounds — each click opens the
     WASAPI device exclusively, and a click landing while the player opens audio fails it
     with D7361-1254-C00D4E85 (MF_E_AUDIO_PLAYBACK_DEVICE_IN_USE), reproduced reliably
     when the user keeps pressing remote keys during the (slow) first load after Kodi
@@ -64,18 +84,14 @@ def release_audio():
     try:
         marker = _audio_marker()
         if not os.path.exists(marker):
-            saved = {}
-            for key in ('audiooutput.streamsilence', 'audiooutput.passthrough',
-                        'audiooutput.guisoundmode', 'screensaver.mode'):
-                saved[key] = (_jsonrpc('Settings.GetSettingValue',
-                                       {'setting': key}).get('result') or {}).get('value')
+            saved = dict((key, _get_kodi_setting(key)) for key in _RELEASED)
             with open(marker, 'w') as f:
                 json.dump(saved, f)
             xbmc.executebuiltin('InhibitIdleShutdown(true)')   # once, balanced by restore
-        _jsonrpc('Settings.SetSettingValue', {'setting': 'audiooutput.streamsilence', 'value': 0})
-        _jsonrpc('Settings.SetSettingValue', {'setting': 'audiooutput.passthrough', 'value': False})
-        _jsonrpc('Settings.SetSettingValue', {'setting': 'audiooutput.guisoundmode', 'value': 0})
-        _jsonrpc('Settings.SetSettingValue', {'setting': 'screensaver.mode', 'value': ''})
+        else:
+            os.utime(marker)        # another try after one that didn't start: release_age() anew
+        for key, val in _RELEASED.items():
+            _set_kodi_setting(key, val)
     except Exception as exc:  # noqa
         log('release_audio failed: {0}'.format(exc))
 
@@ -91,8 +107,21 @@ def netflix_playing():
         return False
 
 
+def release_age():
+    """Seconds since release_audio() saved the settings; None if nothing is released."""
+    import time
+    try:
+        return time.time() - os.path.getmtime(_audio_marker())
+    except OSError:
+        return None
+
+
 def restore_audio():
-    """Restore the settings saved by release_audio() (when playback stops)."""
+    """Restore the settings saved by release_audio() (when playback stops). The saved values
+    stay on disk as audio_restored.json: Kodi writes its settings file only on a clean exit,
+    and BEFORE it stops the services. A restore at Kodi's exit (or one followed by a crash)
+    is thus never written, Kodi starts with the playback values, and the next playback would
+    save those as the user's own. check_restored() / watch_restored() deal with the file."""
     import json
     try:
         marker = _audio_marker()
@@ -105,11 +134,80 @@ def restore_audio():
         except ValueError:
             saved = {}              # unreadable: drop it rather than keep it forever
         for key, val in saved.items():
-            if val is not None:
-                _jsonrpc('Settings.SetSettingValue', {'setting': key, 'value': val})
-        os.remove(marker)
+            if val is not None and not _set_kodi_setting(key, val):
+                log('restore_audio: Kodi refused {0}={1!r}'.format(key, val))
+        if saved:
+            os.replace(marker, _restored_marker())
+            os.utime(_restored_marker())        # its age = time since the restore
+        else:
+            os.remove(marker)
     except Exception as exc:  # noqa
         log('restore_audio failed: {0}'.format(exc))
+
+
+def _drop_restored():
+    try:
+        os.remove(_restored_marker())
+    except OSError:
+        pass
+
+
+def check_restored():
+    """Service start, BEFORE restore_audio(): if the last restore never reached Kodi's
+    settings file (see restore_audio), Kodi started on the playback values: put the user's
+    back. Only when every setting the restore changed is at its playback value; otherwise
+    the restore was saved and the file has done its job. Once per Kodi session: when only the
+    service restarted (the add-on was updated), the values in memory say nothing about the
+    settings file."""
+    import json
+    try:
+        home = xbmcgui.Window(10000)            # its properties live as long as Kodi runs
+        if home.getProperty('nfbridge.restore_checked'):
+            return
+        home.setProperty('nfbridge.restore_checked', '1')
+        path = _restored_marker()
+        if not os.path.exists(path):
+            return
+        try:
+            with open(path) as fh:
+                saved = json.load(fh)
+        except ValueError:
+            return _drop_restored()
+        changed = dict((k, v) for k, v in saved.items()
+                       if k in _RELEASED and v is not None and v != _RELEASED[k])
+        if not changed or any(_get_kodi_setting(k) != _RELEASED[k] for k in changed):
+            return _drop_restored()
+        log('Kodi started with the playback audio settings: restoring {0}'.format(sorted(changed)))
+        for key, val in changed.items():
+            _set_kodi_setting(key, val)
+        os.utime(path)                          # kept: this restore isn't saved yet either
+    except Exception as exc:  # noqa
+        log('check_restored failed: {0}'.format(exc))
+
+
+_SEEN = [None, None]    # the restored file's mtime, and the settings as first seen after it
+
+
+def watch_restored():
+    """Service, now and then while nothing plays: the user changed one of these settings after
+    a restore, so the saved values are no longer theirs: forget them (Kodi writes its settings
+    file when the settings window closes). Compared with what Kodi had right after the restore,
+    not with the saved values: Kodi may have refused one."""
+    try:
+        stamp = os.path.getmtime(_restored_marker())
+    except OSError:
+        return
+    if release_age() is not None:
+        return
+    try:
+        now = dict((k, _get_kodi_setting(k)) for k in _RELEASED)
+        if _SEEN[0] != stamp:
+            _SEEN[:] = [stamp, now]
+        elif now != _SEEN[1]:
+            _drop_restored()
+    except Exception as exc:  # noqa
+        log('watch_restored failed: {0}'.format(exc))
+
 
 # populated per-invocation by router.set_context()
 _CTX = {'base_url': '', 'handle': -1, 'params': {}, 'warm': False}

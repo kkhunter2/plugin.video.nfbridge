@@ -61,7 +61,7 @@ rather have Netflix's own font, leave Kodi's subtitle font on the default.
 |---|---|
 | Playback location | "Embedded" (the default) plays in the add-on's own window. "Delegate" hands the title to the Netflix app from the Microsoft Store, or to an Edge or Chrome window if the app isn't installed. With Delegate, your Kodi subtitle style and the remote controls above don't apply |
 | Switch profile | Choose which Netflix profile to use. Same as Profiles on the home screen |
-| Start Netflix with Kodi | On by default. Netflix starts in the background 10 seconds after Kodi does, so the add-on opens straight away. It costs about 1 GB of memory while Kodi is running. Turn it off if you don't use Netflix much; the first open then takes about 10 seconds |
+| Start Netflix with Kodi | On by default. Netflix starts in the background once Kodi has been up for 20 seconds, nothing is playing and you haven't pressed a key for 5 seconds, so the add-on opens straight away. If you open the add-on before that, it starts right then. It costs about 1 GB of memory while Kodi is running. Turn it off if you don't use Netflix much; the first open then takes about 10 seconds |
 
 There are a few more settings, such as custom Edge or Chrome paths, that you'll rarely
 need.
@@ -71,7 +71,7 @@ need.
 - Lists are saved once loaded, so they open instantly the next time, and Back never
   waits. A list older than 3 hours (My List: 1 hour) still opens instantly with the saved
   copy; it's reloaded in the background and the new version shows the next time you open
-  it. That's why a row Netflix just added can take a while to show up. Resume points and
+  it (Continue Watching updates on screen as soon as the new version is in). That's why a row Netflix just added can take a while to show up. Resume points and
   watched marks usually update right after you watch something; if Netflix is still
   getting ready, they update the next time you open the list.
 - You can browse Netflix while Kodi plays something else (your own files, another

@@ -184,6 +184,10 @@ msgctxt "#30057"
 msgid "Could not start the Netflix player: {0}"
 msgstr "Não foi possível iniciar o player da Netflix: {0}"
 
+msgctxt "#30058"
+msgid "A Netflix title is playing - stop it first"
+msgstr "Um título da Netflix está em reprodução; pare-o primeiro"
+
 # ---- Settings: categories ----
 msgctxt "#30100"
 msgid "General"

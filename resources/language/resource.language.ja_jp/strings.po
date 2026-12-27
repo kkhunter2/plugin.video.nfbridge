@@ -184,6 +184,10 @@ msgctxt "#30057"
 msgid "Could not start the Netflix player: {0}"
 msgstr "Netflixプレーヤーを起動できませんでした: {0}"
 
+msgctxt "#30058"
+msgid "A Netflix title is playing - stop it first"
+msgstr "Netflixの作品を再生中です。先に停止してください"
+
 # ---- Settings: categories ----
 msgctxt "#30100"
 msgid "General"

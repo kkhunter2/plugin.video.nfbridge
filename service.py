@@ -10,13 +10,24 @@ from resources.lib import kodiutils, player, cache, router
 from resources.lib import nfclient
 
 
+PRESTART_DELAY = 20     # s after Kodi's start
+PRESTART_IDLE = 5       # s without a key press
+# s after which released audio settings with no title playing are a failed start: longer than
+# the launch wait (nfclient ready_timeout, 60 s) plus the /play timeout (120 s)
+RELEASE_LIMIT = 200
+
+
 def _prestart():
-    """Setting 'prestart': launch the daemon and cache home shortly after Kodi starts, so
-    the first open of the add-on doesn't wait ~11 s for WebView2 + Netflix. Waits a bit
-    first so it doesn't compete with Kodi's own startup."""
+    """Setting 'prestart': launch the daemon and cache home after Kodi starts, so the first
+    open of the add-on doesn't wait ~11 s for WebView2 + Netflix. The launch is heavy, so it
+    waits for a quiet moment: Kodi's own startup is over, nothing plays and no key was
+    pressed for a few seconds. Opening the add-on earlier launches the daemon at once."""
     monitor = xbmc.Monitor()
-    if monitor.waitForAbort(10):
+    if monitor.waitForAbort(PRESTART_DELAY):
         return
+    while xbmc.Player().isPlaying() or xbmc.getGlobalIdleTime() < PRESTART_IDLE:
+        if monitor.waitForAbort(2):
+            return
     try:
         from resources.lib import routes
         routes.prefetch(stop=monitor.abortRequested)
@@ -46,7 +57,8 @@ def _open_list_params():
 
 def _requeue(items):
     for it in items:
-        cache.queue(dict((k, v) for k, v in it.items() if k != '_redraw'), redraw=bool(it.get('_redraw')))
+        cache.queue(dict((k, v) for k, v in it.items() if k != '_redraw'),
+                    redraw='new' if it.get('_redraw') == 'new' else bool(it.get('_redraw')))
 
 
 def _revalidate(monitor):
@@ -54,7 +66,7 @@ def _revalidate(monitor):
     in the background, so Back never waits for the daemon. It gives way while the add-on
     is building a list for the user (cache.touch_foreground) and stops once a Netflix
     title starts (the rest waits in the queue). A list queued with redraw (the one on
-    screen when a playback stopped) is redrawn afterwards, only if it is still on screen
+    screen when a playback stopped, or Continue Watching opened stale) is redrawn afterwards, only if it is still on screen
     and Kodi is idle."""
     from resources.lib import routes
     while not monitor.abortRequested():
@@ -70,13 +82,17 @@ def _revalidate(monitor):
             if monitor.abortRequested() or kodiutils.netflix_playing():
                 return _requeue(items[n:])  # the daemon window must stay on the film
             params = dict((k, v) for k, v in item.items() if k != '_redraw')
+            before = cache.stored()
             try:
                 routes.warm(params)
             except Exception as exc:  # noqa
                 kodiutils.log('background update of {0} failed: {1}'.format(params, exc))
             if kodiutils.netflix_playing():
                 return _requeue(items[n:])  # interrupted by a playback: redo it later
-            if item.get('_redraw') and _idle_on(params, monitor):
+            redraw = item.get('_redraw')
+            if redraw == 'new' and cache.stored() == before:
+                redraw = None           # nothing new came
+            if redraw and _idle_on(params, monitor):
                 xbmc.executebuiltin('Container.Refresh')
 
 
@@ -101,12 +117,14 @@ def main():
     # and the user is left without GUI sounds / their audio settings. Hand everything
     # back at startup — unless the daemon is genuinely still playing across the restart.
     if not client.health().get('playing'):
+        kodiutils.check_restored()      # first: it judges the settings Kodi started with
         kodiutils.restore_audio()
     prestart = None
     if kodiutils.setting('prestart', 'true') == 'true':
         prestart = threading.Thread(target=_prestart, daemon=True)
         prestart.start()
     missed = False
+    ticks = 0
     signins = None
     worker = None
     while not monitor.abortRequested():
@@ -138,6 +156,11 @@ def main():
                 cache.queue(shown, redraw=True)
             elif shown:
                 _refresh_open_list()        # a list the service doesn't update (search...)
+        elif (not playing and (kodiutils.release_age() or 0) > RELEASE_LIMIT
+              and (not h.get('busy') if h else client.down())):
+            # a play that never started (timed out, the daemon died): no stop will follow
+            kodiutils.log('no title playing: restoring the audio settings')
+            kodiutils.restore_audio()
         # a sign-in (or a profile picked in the window) just finished: a list on screen was
         # made before it (e.g. only 'Sign in to Netflix'), so draw it again
         n = h.get('signins')
@@ -146,6 +169,9 @@ def main():
                 _refresh_open_list()
             signins = n
         was_playing = playing
+        ticks += 1
+        if not playing and ticks % 5 == 0:
+            kodiutils.watch_restored()
         # only once the daemon answers: the worker never launches it (Kodi start, a daemon
         # that died), the add-on or the prestart does
         if (h and not playing and not (worker and worker.is_alive()) and cache.queued()):
@@ -153,7 +179,10 @@ def main():
             worker.start()
         if monitor.waitForAbort(2):
             break
-    kodiutils.restore_audio()                 # restore on Kodi shutdown too
+    # mid-playback: this covers the add-on being disabled / updated; when Kodi itself is
+    # exiting its settings file is already written, and the next start restores them
+    kodiutils.watch_restored()
+    kodiutils.restore_audio()
     # Kodi is exiting -> take the daemon down with it so no orphan Netflix window/process
     # (and its audio device hold) lingers after Kodi is gone. Quick: Kodi kills a service
     # that takes over 5 s to stop. The prefetch stops waiting on abort; a daemon it

@@ -22,8 +22,8 @@ Kodi as a cancel just as the add-on finishes (seen in its debug log); a Kodi cra
 2026-11-15 coincided with the end of such a 5 s rebuild. Stale marks are still re-read
 at once when the daemon answers ready (defer(marks_now=)). The add-on itself never redraws
 a list from the background: a Container.Refresh that lands while Kodi loads another list
-starts a second, overlapping load (seen live); only the service redraws, and only the list
-that was on screen at a playback stop, when Kodi is idle. Past MAX_STALE an expired entry
+starts a second, overlapping load (seen live); only the service redraws, when Kodi is
+idle: the list on screen at a playback stop, and Continue Watching once updated. Past MAX_STALE an expired entry
 is rebuilt in the foreground again (a background update that keeps failing).
 """
 import os
@@ -41,6 +41,7 @@ MAX_STALE = 7 * 86400   # s past which an expired entry is no longer served as i
 _FG = 'foreground.stamp'
 
 _DEFER = [False]
+_STORED = [0]           # entries this process has written (see stored())
 _STALE = [False]        # this invocation served an entry that needs bringing up to date
 _MARKS_NOW = [None]     # deferred mode: callable -> True if stale marks may be re-read now
 
@@ -103,6 +104,7 @@ def _store(path, entry):
         for i in range(5):
             try:
                 os.replace(tmp, path)
+                _STORED[0] += 1
                 break
             except PermissionError:
                 if i == 4:
@@ -220,12 +222,20 @@ def cached_when(key, ttl, fn, keep, refresh=None):
     return _cached(key, ttl, fn, keep, refresh)
 
 
+def stored():
+    """How many entries this process has written: the service compares it around an update to
+    see whether that brought anything new."""
+    return _STORED[0]
+
+
 def queue(params, redraw=False):
     """Ask the service to bring the list behind these plugin params up to date. redraw:
-    redraw it afterwards if it is still on screen (only the service's own post-stop case)."""
+    redraw it afterwards if it is still on screen: True (the service, after a playback stop)
+    or 'new' (Continue Watching opened stale), only if the update stored something. Else an
+    update that keeps failing would redraw a stale list, which queues it again, for ever."""
     item = dict(params)
     if redraw:
-        item['_redraw'] = '1'
+        item['_redraw'] = 'new' if redraw == 'new' else '1'
     path = os.path.join(_dir(), _QUEUE)
     try:
         with open(path, 'a', encoding='utf-8') as fh:
@@ -276,7 +286,8 @@ def take_queue():
                 if same is None:
                     out.append(item)
                 elif item.get('_redraw'):
-                    same['_redraw'] = '1'
+                    same['_redraw'] = ('1' if '1' in (item['_redraw'], same.get('_redraw'))
+                                       else 'new')
     finally:
         try:
             os.remove(taken)

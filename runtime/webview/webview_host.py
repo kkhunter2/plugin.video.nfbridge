@@ -382,7 +382,7 @@ SEARCH_EXTRACT_JS = (
     'if(!gk)return "[]";var g=c[gk];'
     'var ek=Object.keys(g).filter(function(x){return x.indexOf("entities")>=0;})[0];'
     'var edges=((g[ek]||{}).edges)||[];var out=[];'
-    'edges.forEach(function(ed){var n=ed.node||{};var ue=((n.unifiedEntity||{}).__ref)||"";'
+    'edges.forEach(function(ed){var n=ed.node||{};if(n.__ref)n=c[n.__ref]||{};var ue=((n.unifiedEntity||{}).__ref)||"";'
     'var m=ue.match(/^(Movie|Show|Episode):\\{"videoId":(\\d+)\\}/);if(!m)return;'
     'var art=null;var ar=(n.contextualArtwork||{}).__ref;if(ar&&c[ar]){var ae=c[ar];'
     'Object.keys(ae).forEach(function(f){if(art)return;try{if(ae[f]&&ae[f].url)art=ae[f].url;}catch(_){}});}'
@@ -807,8 +807,10 @@ def _done_focus(quiet):
     """Hand the keyboard back to Kodi after a browse request. A quiet one (the Kodi-start
     prefetch) may run while the user is in another app: only take the foreground back
     if our window took it."""
-    if not quiet or _foreground_is_daemon():
+    if not quiet:
         _focus_kodi()
+    elif _foreground_is_daemon():
+        _focus_back()
 
 
 def _same_title(r, title):
@@ -940,20 +942,26 @@ def _is_foreground():
         return False
 
 
-def _foreground_is_daemon():
-    """True if the foreground window belongs to OUR daemon UI — our own process OR a
-    WebView2 child (msedgewebview2.exe). WebView2 renders in separate processes, so right
-    after login the focused window is an Edge child with a DIFFERENT pid; _own_hwnd()/
+def _foreground():
+    import ctypes
+    u = ctypes.windll.user32
+    u.GetForegroundWindow.restype = ctypes.c_void_p
+    return u.GetForegroundWindow() or 0
+
+
+def _foreground_is_daemon(fg=None):
+    """True if the foreground window belongs to OUR daemon UI — our own process OR one of
+    OUR WebView2 children (msedgewebview2.exe). WebView2 renders in separate processes, so
+    right after login the focused window is an Edge child with a DIFFERENT pid; _own_hwnd()/
     _is_foreground() miss it (they only match our own pid's window), which is why focus
-    never returned to Kodi until the user clicked. This catches the Edge-child case so the
-    monitor can hand focus back."""
+    never returned to Kodi until the user clicked. Other apps use WebView2 too (Windows
+    search, Teams, ...): theirs aren't ours to take the focus from."""
     try:
         import ctypes
         from ctypes import wintypes
         u = ctypes.windll.user32
         k = ctypes.windll.kernel32
-        u.GetForegroundWindow.restype = ctypes.c_void_p
-        fg = u.GetForegroundWindow()
+        fg = _foreground() if fg is None else fg
         if not fg:
             return False
         pid = wintypes.DWORD()
@@ -967,12 +975,106 @@ def _foreground_is_daemon():
             buf = ctypes.create_unicode_buffer(260)
             size = wintypes.DWORD(260)
             if k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
-                return buf.value.lower().endswith('msedgewebview2.exe')
+                return (buf.value.lower().endswith('msedgewebview2.exe')
+                        and _is_our_child(pid.value))
             return False
         finally:
             k.CloseHandle(h)
     except Exception:
         return False
+
+
+def _is_our_child(pid):
+    """True if pid descends from this process (WebView2: we start its browser process, which
+    starts the others)."""
+    import ctypes
+    from ctypes import wintypes
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [('dwSize', wintypes.DWORD), ('cntUsage', wintypes.DWORD),
+                    ('th32ProcessID', wintypes.DWORD), ('th32DefaultHeapID', ctypes.c_size_t),
+                    ('th32ModuleID', wintypes.DWORD), ('cntThreads', wintypes.DWORD),
+                    ('th32ParentProcessID', wintypes.DWORD), ('pcPriClassBase', wintypes.LONG),
+                    ('dwFlags', wintypes.DWORD), ('szExeFile', wintypes.WCHAR * 260)]
+
+    # own WinDLL instance: setting restype on the shared windll would change other callers'
+    k = ctypes.WinDLL('kernel32')
+    k.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    k.Process32FirstW.argtypes = k.Process32NextW.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    snap = k.CreateToolhelp32Snapshot(0x2, 0)       # TH32CS_SNAPPROCESS
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        return False
+    parent = {}
+    try:
+        e = PROCESSENTRY32W()
+        e.dwSize = ctypes.sizeof(e)
+        more = k.Process32FirstW(snap, ctypes.byref(e))
+        while more:
+            parent[e.th32ProcessID] = e.th32ParentProcessID
+            more = k.Process32NextW(snap, ctypes.byref(e))
+    finally:
+        k.CloseHandle(snap)
+    me = os.getpid()
+    for _ in range(8):
+        pid = parent.get(pid)
+        if not pid:
+            return False
+        if pid == me:
+            return True
+    return False
+
+
+# the window that last had the foreground before ours took it; noted from the very start,
+# before our window exists
+_LAST_FG = [0]
+
+
+def _note_foreground(fg):
+    """fg: the handle _foreground_is_daemon() just judged, not a new reading: ours may have
+    taken the foreground in between."""
+    if fg:
+        _LAST_FG[0] = fg
+
+
+def _focus_back():
+    """Our off-screen window took the foreground by itself: give it back to the window that
+    had it, else (that one is gone, or minimized since) to Kodi."""
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        hwnd = ctypes.c_void_p(_LAST_FG[0] or 0)
+        if _LAST_FG[0] and not _foreground_is_daemon(_LAST_FG[0]) and u.IsWindow(hwnd) and u.IsWindowVisible(hwnd) and not u.IsIconic(hwnd):
+            return _force_foreground(_LAST_FG[0])
+    except Exception:
+        pass
+    _focus_kodi()
+
+
+# True while the window lives off-screen, where it must never have the focus. Cleared by
+# _set_taskbar(visible) just before the user is shown the window (sign-in, playback).
+_NO_FOCUS = [False]
+
+
+def _focus_guard():
+    """Thread, from before the window exists: should the off-screen window get the foreground
+    all the same (showing it does that at every launch, WS_EX_NOACTIVATE or not), give it
+    back at once. Win32 only: the monitor can't do it, its page calls
+    wait for seconds while a page loads."""
+    start = time.monotonic()
+    while True:
+        try:
+            if _NO_FOCUS[0]:
+                fg = _foreground()
+                if not _foreground_is_daemon(fg):
+                    _note_foreground(fg)
+                elif _NO_FOCUS[0]:              # not surfaced in the meantime
+                    _focus_back()
+        except Exception:
+            pass
+        time.sleep(0.02 if time.monotonic() - start < 30 else 0.1)
 
 
 def _set_window_icon():
@@ -1004,7 +1106,10 @@ def _set_taskbar(hwnd, visible):
     """Show/hide the window's taskbar button. While the window lives off-screen a taskbar
     button is a trap: clicking it 'activates' a window nobody can see. Toggle
     WS_EX_TOOLWINDOW (no taskbar button) <-> WS_EX_APPWINDOW; the ex-style only takes
-    effect while the window is hidden, so hide/re-show around the change."""
+    effect while the window is hidden, so hide/re-show around the change. Off-screen the
+    window is also WS_EX_NOACTIVATE, so Windows doesn't hand it the focus; that must be off
+    whenever the user sees it (sign-in, playback), or keys wouldn't reach it."""
+    _NO_FOCUS[0] = not visible
     try:
         import ctypes
         from ctypes import wintypes
@@ -1012,12 +1117,16 @@ def _set_taskbar(hwnd, visible):
         if not hwnd:
             return
         GWL_EXSTYLE, WS_EX_TOOLWINDOW, WS_EX_APPWINDOW = -20, 0x00000080, 0x00040000
+        WS_EX_NOACTIVATE = 0x08000000
         u.GetWindowLongW.restype = ctypes.c_long
         u.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
         u.SetWindowLongW.restype = ctypes.c_long
         u.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
         ex = u.GetWindowLongW(hwnd, GWL_EXSTYLE)
-        want = (ex & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW if visible else (ex | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW
+        if visible:
+            want = (ex | WS_EX_APPWINDOW) & ~(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
+        else:
+            want = (ex | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) & ~WS_EX_APPWINDOW
         if want == ex:
             return
         u.ShowWindow(hwnd, 0)                  # SW_HIDE
@@ -1092,7 +1201,8 @@ def _force_foreground(hwnd):
         try:
             u.keybd_event(0x12, 0, 0, 0)       # ALT down
             u.keybd_event(0x12, 0, 0x0002, 0)  # ALT up
-            u.ShowWindow(hwnd, 9)              # SW_RESTORE
+            if u.IsIconic(hwnd):
+                u.ShowWindow(hwnd, 9)          # SW_RESTORE (it would un-maximize a maximized one)
             u.BringWindowToTop(hwnd)
             u.SetForegroundWindow(hwnd)
             u.SetActiveWindow(hwnd)
@@ -1246,9 +1356,9 @@ def _start_rpc(window, port):
                 req = json.loads(self.rfile.read(ln) or b'{}')
             except Exception as exc:
                 return send(self, 400, {'err': 'bad request: %s' % exc})
-            if req.get('bg') and _FS[0] and self.path in ('/pinot', '/episodes', '/search', '/home'):
-                # a background update (the add-on's service) never navigates the window
-                # away from a playing title. Checked under the lock: a /play that got here
+            if _FS[0] and self.path in ('/pinot', '/episodes', '/search', '/home'):
+                # a list (the service's update, or the user browsing in Kodi meanwhile)
+                # never navigates the window away from a playing title. Checked under the lock: a /play that got here
                 # first has set _FS by now.
                 send(self, 200, {'err': 'playing', 'rows': [], 'seasons': [], 'results': []})
             elif self.path == '/falcor':
@@ -1261,9 +1371,9 @@ def _start_rpc(window, port):
                 send(self, 200, {'seasons': _episodes_get(window, req.get('videoId', ''))})
             elif self.path == '/home':
                 send(self, 200, _go_home(window))
-            elif self.path == '/pinot' and req.get('quiet') and _FS[0]:
-                # a background prefetch never takes the window from a playing title
-                send(self, 200, {'rows': [], 'err': 'playing'})
+            elif self.path in ('/pinot', '/episodes') and (req.get('quiet') or req.get('bg')) and AUTH_SHOWN[0]:
+                # nor from the user signing in or picking a profile in it
+                send(self, 200, {'rows': [], 'seasons': [], 'err': 'sign-in'})
             elif self.path == '/pinot':
                 send(self, 200, _pinot_page(
                     window, req.get('path') or '/browse', rows=int(req.get('rows') or 40),
@@ -1301,17 +1411,30 @@ def _start_rpc(window, port):
     threading.Thread(target=srv.serve_forever, daemon=True).start()
 
 
+# What a page still lacks, as a string of flags: h(ide css), b(ack keys), n(av OSD) and, on a
+# watch page only, f(ont), s(tyle).
+INJECT_PROBE_JS = ('(function(){var w=location.href.indexOf("/watch/")>=0,r="";'
+                   'if(!document.getElementById("nf-noscroll"))r+="h";'
+                   'if(!window.__BKL)r+="b";if(!window.__NFNAV)r+="n";'
+                   'if(w&&!window.__KSF)r+="f";'
+                   'if(w&&!document.getElementById("nf-subfont"))r+="s";return r;})()')
+_INJECT = (('h', HIDE_JS), ('b', BACK_KEY_JS), ('n', NAV_JS), ('f', LOAD_JS), ('s', STYLE_JS))
+
+
+def _inject(window):
+    """Add our scripts / styles to the page, only those it lacks: the font alone is a
+    ~170 KB script, too much to send every few seconds for as long as Kodi runs."""
+    need = window.evaluate_js(INJECT_PROBE_JS) or ''
+    for flag, js in _INJECT:
+        if js and flag in need:
+            window.evaluate_js(js)
+
+
 def injector(window):
     while True:
         try:
             with _rpc_lock:
-                window.evaluate_js(HIDE_JS)
-                window.evaluate_js(BACK_KEY_JS)
-                window.evaluate_js(NAV_JS)
-                if LOAD_JS:
-                    window.evaluate_js(LOAD_JS)
-                if STYLE_JS:
-                    window.evaluate_js(STYLE_JS)
+                _inject(window)
         except Exception:
             pass
         time.sleep(3)
@@ -1409,6 +1532,15 @@ MUTE_PREVIEWS_JS = (
     "sweep();}catch(e){}})()")
 
 
+# The monitor's tick while nothing plays: mute previews and say where the page is, in one
+# cheap call. Not CONTEXT_JS: that copies the page's whole Apollo cache (cache.extract()),
+# far too heavy for twice a second for as long as Kodi runs.
+IDLE_JS = ('(function(){' + MUTE_PREVIEWS_JS + ';var g=false;'
+           'try{g=!!netflix.reactContext.models.userInfo.data.guid;}catch(e){}'
+           'return JSON.stringify({u:location.href,signed:g,'
+           'gate:document.querySelectorAll(' + json.dumps(GATE_SEL) + ').length});})()')
+
+
 # True only while the window has been SURFACED for the user (/show sign-in, /switch
 # fallback): then the monitor neither auto-picks a profile nor reclaims the foreground
 # until the user is signed in and past the gate. At launch the window is off-screen, so
@@ -1435,8 +1567,11 @@ def window_monitor(window):
             try:
                 if _FS[0]:
                     st = json.loads(window.evaluate_js(
-                        'JSON.stringify({u:location.href,v:!!document.querySelector("video"),'
-                        'e:/D7\\d{3}/.test(document.body.innerText),b:!!window.__TOKODI})') or '{}')
+                        # the error text is looked for only without a video: innerText lays
+                        # the whole page out, twice a second during the film otherwise
+                        '(function(){var v=!!document.querySelector("video");'
+                        'return JSON.stringify({u:location.href,v:v,'
+                        'e:!v&&/D7\\d{3}/.test(document.body.innerText),b:!!window.__TOKODI});})()') or '{}')
                     url = st.get('u', '')
                     on_watch = '/watch/' in url
                     has_video = bool(st.get('v'))
@@ -1469,10 +1604,7 @@ def window_monitor(window):
                 else:
                     # Not in real playback -> kill any auto-playing preview/trailer audio on
                     # the (off-screen) browse page so it never leaks sound with no picture.
-                    try:
-                        window.evaluate_js(MUTE_PREVIEWS_JS)
-                    except Exception:
-                        pass
+                    # (IDLE_JS does it, and reports the page's state.)
                     # Browse is direct-HTTP now, so the daemon window NEVER needs to reach
                     # home — after login it only has to get out of the way. So focus handoff
                     # is keyed on SIGN-IN (guid), NOT on locoRoot. (The old locoRoot gate is
@@ -1482,16 +1614,12 @@ def window_monitor(window):
                     # mouse click.) We still auto-pick a profile off-screen so later playback
                     # has one, but we don't BLOCK the focus handoff on it.
                     try:
-                        ctx = json.loads(window.evaluate_js(CONTEXT_JS) or '{}')
+                        st = json.loads(window.evaluate_js(IDLE_JS) or '{}') or {}
                     except Exception:
-                        ctx = {}
-                    try:
-                        href = window.evaluate_js('location.href') or ''
-                    except Exception:
-                        href = ''
-                    on_login = '/login' in href
-                    signed_in = bool(ctx.get('guid'))
-                    on_gate = signed_in and not on_login and _on_profile_gate(window)
+                        st = {}
+                    on_login = '/login' in (st.get('u') or '')
+                    signed_in = bool(st.get('signed'))
+                    on_gate = signed_in and not on_login and bool(st.get('gate'))
                     # keep the off-screen session progressing past the profile gate (for
                     # playback) by entering the configured profile — but NOT while the window
                     # is surfaced for the user (/switch fallback): then it is theirs to click.
@@ -1508,16 +1636,6 @@ def window_monitor(window):
                             _hide_to_kodi(window)
                             AUTH_SHOWN[0] = False
                             _SIGNINS[0] += 1
-                    else:
-                        # not surfaced for auth: if our window re-grabbed the foreground, push
-                        # it off-screen and return focus to Kodi. Runs every tick, so a late
-                        # focus grab is reclaimed within ~0.5s without a mouse click.
-                        try:
-                            if _foreground_is_daemon():
-                                _render_offscreen(window)
-                                _focus_kodi()
-                        except Exception:
-                            pass
             except Exception:
                 pass
             finally:
@@ -1587,6 +1705,11 @@ def _back_hook_thread():
 
 
 def on_start(window):
+    if _offscreen:
+        # pywebview re-applies WS_EX_NOACTIVATE on every activation while focus is False;
+        # from here on _set_taskbar decides it
+        window.events.shown.wait(15)
+        window.focus = True
     threading.Thread(target=injector, args=(window,), daemon=True).start()
     threading.Thread(target=_back_hook_thread, daemon=True).start()
     threading.Thread(target=_nav_handler, args=(window,), daemon=True).start()
@@ -1774,7 +1897,12 @@ except Exception:
 # never prefetches), but a window positioned off-screen DOES render while staying
 # invisible -> data loads with no flash. /play and /show move it on-screen.
 _offscreen = bool(RPC_PORT) and os.environ.get('NF_FULLSCREEN') != '1'
+if _offscreen:
+    _NO_FOCUS[0] = True
+    _note_foreground(_foreground())     # gets the focus back should our window take it
+    threading.Thread(target=_focus_guard, daemon=True).start()
 _win = webview.create_window('Nflix', URL, width=1600, height=900,
+                             focus=not _offscreen,      # created without taking the focus
                              x=(-4000 if _offscreen else None),
                              y=(-4000 if _offscreen else None),
                              fullscreen=(os.environ.get('NF_FULLSCREEN') == '1'))

@@ -126,8 +126,10 @@ class NetflixClient:
         stop: callable; True ends the wait (e.g. Kodi is exiting)."""
         up = self.running()
         if up and self.code_ver:
-            ver = self.health().get('ver')
-            if ver is not None and ver != self.code_ver:
+            h = self.health()
+            ver = h.get('ver')
+            # not under a playing title: quitting it would end the film
+            if ver is not None and ver != self.code_ver and not h.get('playing'):
                 try:
                     self._get('/quit', timeout=3)   # stale daemon -> stop it
                 except Exception:
@@ -235,7 +237,7 @@ class NetflixClient:
         if not q:
             return []
         try:
-            return (self._post('/search', {'q': q}, timeout=45) or {}).get('results', [])
+            return self._hydrate((self._post('/search', {'q': q}, timeout=45) or {}).get('results', []))
         except Exception as exc:  # noqa
             raise NetflixError(str(exc))
 

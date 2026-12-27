@@ -12,7 +12,8 @@ def _client():
 
 
 class NotReady(Exception):
-    """The daemon couldn't be made ready for a fetch the list needed."""
+    """The daemon couldn't be made ready for a fetch the list needed, or a title plays in
+    its window (loading a page there would end the film)."""
 
 
 class _Lazy(object):
@@ -50,7 +51,7 @@ class _Lazy(object):
                     self.real.launcher = None
                     ok = self.real.ensure(stop=xbmc.Monitor().abortRequested)
                 else:
-                    ok = self.real.ensure()
+                    ok = not self.real.health().get('playing') and self.real.ensure()
                 if not ok or (warm and kodiutils.netflix_playing()):
                     raise NotReady()
                 self._ok = True
@@ -67,6 +68,9 @@ def _not_ready(c):
     if kodiutils.warm():
         return
     h = c.health()
+    if h.get('playing'):
+        kodiutils.notify(kodiutils.localize(30058, 'A Netflix title is playing - stop it first'))
+        return kodiutils.end_directory(succeeded=False)
     if h.get('login') or (h and not h.get('ready')):
         # parked on the sign-in form (or signed out): offer sign-in as an ACTION item (not
         # a folder), so clicking runs the signin route without opening an empty directory
@@ -223,7 +227,7 @@ def home():
         return kodiutils.end_directory(content='files')
     def _m(sid, default):
         return '[B]{0}[/B]'.format(kodiutils.localize(sid, default))
-    kodiutils.add_directory(_m(30001, 'Search'), kodiutils.url_for(action='search'))
+    kodiutils.add_directory(_m(30001, 'Search'), kodiutils.url_for(action='search'), is_folder=False)
     kodiutils.add_directory(_m(30002, 'My List'), kodiutils.url_for(action='mylist'))
     kodiutils.add_directory(_m(30003, 'Series & Movies'), kodiutils.url_for(action='categories'))
     kodiutils.add_directory(_m(30004, 'Profiles'), kodiutils.url_for(action='profiles'))
@@ -269,7 +273,7 @@ def row():
 
 def profiles():
     c = _client()
-    if not c.ensure():
+    if c.health().get('playing') or not c.ensure():
         return _not_ready(c)
     try:
         for i, p in enumerate(c.profiles()):
@@ -396,14 +400,24 @@ def my_list():
 def search():
     # Search runs in the daemon (Netflix's own Pinot search page, read from the Apollo
     # cache); the daemon returns to /browse on the next home() call.
-    q = kodiutils.prompt()
+    # The prompt is an action item that opens the results under their own URL: Kodi re-runs
+    # the add-on on Back and on a refresh, which would ask for the text again.
+    q = kodiutils.param('q')
     if not q:
-        return kodiutils.end_directory()
-    c = _client()
-    if not c.ensure():
-        return _not_ready(c)
+        q = kodiutils.prompt()
+        if kodiutils.handle() >= 0:     # opened as a folder (a favourite of an older version)
+            kodiutils.end_directory(succeeded=False)
+        if q:
+            import xbmc
+            xbmc.executebuiltin('Container.Update({0})'.format(kodiutils.url_for(action='search', q=q)))
+        return
+    c = _lazy_client()
+    # hashed: the cache's file names keep only ASCII, so Korean searches would share one
+    key = 'search_' + hashlib.md5(q.encode('utf-8')).hexdigest()[:16]
     try:
-        results = cache.cached_ok('search_{0}'.format(q[:40]), 300, lambda: c.search(q))
+        results = cache.cached_ok(key, ROW_TTL, lambda: c.search(q), refresh=c.refresh_marks)
+    except NotReady:
+        return _not_ready(c.real)
     except Exception as exc:  # noqa
         kodiutils.notify(kodiutils.localize(30048, 'Search failed: {0}').format(exc))
         return kodiutils.end_directory()
