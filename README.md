@@ -15,7 +15,8 @@ Windows only.
 - Kodi 20 or newer, the desktop version from kodi.tv. The Microsoft Store version of
   Kodi won't work.
 - A Netflix account. For 4K you also need what Netflix asks for (Premium plan, a 4K
-  screen and so on).
+  screen and so on). Dolby Vision also needs the free *Dolby Vision Extensions* app from the
+  Microsoft Store; without it you get HDR10.
 
 You don't need to install Python or anything else. Everything ships in the zip.
 

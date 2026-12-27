@@ -890,7 +890,8 @@ def _set_fullscreen(window, on):
         elif not on and _FS[0]:
             _set_square_corners(hwnd, False)
             u.SetWindowLongW(hwnd, GWL_STYLE, _PREV_STYLE[0] or 0x00CF0000)
-            u.SetWindowPos(hwnd, 0, -sw - 200, -sh - 200, sw, sh, 0x0020 | 0x0010)  # FRAMECHANGED|NOACTIVATE
+            x, y = _park_pos(sw, sh)
+            u.SetWindowPos(hwnd, 0, x, y, sw, sh, 0x0020 | 0x0010)  # FRAMECHANGED|NOACTIVATE
             _FS[0] = False
             _NAV[0] = False          # leaving playback -> drop any OSD-nav state
             del _NAV_Q[:]
@@ -1136,6 +1137,22 @@ def _set_taskbar(hwnd, visible):
         pass
 
 
+def _park_pos(w, h):
+    """Where the window (w x h, physical px) hides: beyond a bottom corner of the primary
+    screen, with only 2 px of its invisible border still on it. Not off every screen: the
+    browser then can't tell which display it is on and answers that protected 4K / HDR
+    (HDCP 2.2) isn't possible, mostly for the rest of its life: Netflix played 1080p H.264
+    (seen 2026-12, WebView2 159). The side is one where no other monitor is."""
+    import ctypes
+    m = ctypes.windll.user32.GetSystemMetrics
+    sw, sh, vx, vw = m(0), m(1), m(76), m(78)       # primary size; virtual screen x, width
+    if vx + vw <= sw:
+        return sw - 2, sh - 2
+    if vx >= 0:
+        return 2 - w, sh - 2
+    return vx - w - 200, -h - 200                   # monitors on both sides: off them all
+
+
 def _render_offscreen(window):
     """Show the window OFF-SCREEN so it keeps rendering, WITHOUT activating it (so Kodi
     keeps keyboard focus) and without a taskbar button. SW_SHOWNOACTIVATE + a no-activate
@@ -1147,10 +1164,10 @@ def _render_offscreen(window):
         if hwnd:
             u.ShowWindow(hwnd, 4)   # SW_SHOWNOACTIVATE (un-minimize / show, no focus steal)
             # screen-sized (physical px) so Netflix lays the page out at full width: more
-            # tiles per row / sections per viewport are loaded. Placed entirely beyond the
-            # top-left of the virtual screen so nothing shows.
+            # tiles per row / sections per viewport are loaded. Placed so nothing shows.
             sw, sh = u.GetSystemMetrics(0), u.GetSystemMetrics(1)
-            u.SetWindowPos(hwnd, 0, -sw - 200, -sh - 200, sw, sh, 0x0014)  # NOACTIVATE|NOZORDER
+            x, y = _park_pos(sw, sh)
+            u.SetWindowPos(hwnd, 0, x, y, sw, sh, 0x0014)  # NOACTIVATE|NOZORDER
             _set_taskbar(hwnd, False)
             return
     except Exception:
@@ -1257,7 +1274,7 @@ def _focus_kodi():
 
 
 def _move_onscreen(hwnd):
-    """The window normally lives OFF-SCREEN (-4000,-4000; see _render_offscreen). Before
+    """The window normally lives off-screen (see _park_pos). Before
     showing it to the user (sign-in / profile gate / play) put it back on the primary
     screen, centred, else 'show' just shows an invisible window."""
     try:
@@ -1893,6 +1910,16 @@ try:
 except Exception:
     pass
 
+def _start_pos():
+    """_park_pos for the 1600 x 900 window below, in pywebview's logical pixels."""
+    try:
+        scale = ctypes.windll.user32.GetDpiForSystem() / 96.0
+        x, y = _park_pos(int(1600 * scale), int(900 * scale))
+        return int(x // scale), int(y // scale)
+    except Exception:
+        return -4000, -4000
+
+
 # The browse daemon lives OFF-SCREEN: a hidden/minimized window does NOT render (akira
 # never prefetches), but a window positioned off-screen DOES render while staying
 # invisible -> data loads with no flash. /play and /show move it on-screen.
@@ -1903,7 +1930,7 @@ if _offscreen:
     threading.Thread(target=_focus_guard, daemon=True).start()
 _win = webview.create_window('Nflix', URL, width=1600, height=900,
                              focus=not _offscreen,      # created without taking the focus
-                             x=(-4000 if _offscreen else None),
-                             y=(-4000 if _offscreen else None),
+                             x=(_start_pos()[0] if _offscreen else None),
+                             y=(_start_pos()[1] if _offscreen else None),
                              fullscreen=(os.environ.get('NF_FULLSCREEN') == '1'))
 webview.start(on_start, _win, private_mode=False, storage_path=_profile)

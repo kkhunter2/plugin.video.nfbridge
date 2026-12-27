@@ -14,6 +14,8 @@ Windows 전용입니다.
 - Kodi 20 이상. 홈페이지에서 받는 데스크톱판이어야 하고, Microsoft Store판 Kodi에서는
   동작하지 않습니다.
 - 넷플릭스 계정. 4K로 보려면 넷플릭스가 정한 조건(프리미엄 요금제, 4K 화면 등)도 갖춰야 합니다.
+  돌비비전으로 보려면 Microsoft Store의 무료 앱 "Dolby Vision Extensions"도 필요합니다. 없으면
+  HDR10으로 나옵니다.
 
 Python 같은 다른 프로그램은 설치하지 않아도 됩니다. 필요한 것은 zip 안에 다 들어 있습니다.
 
