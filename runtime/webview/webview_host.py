@@ -1721,12 +1721,39 @@ def _back_hook_thread():
         pass
 
 
+# Netflix's page config says enableDV:false for Edge on Windows (seen 2026-12), and the player
+# then leaves Dolby Vision out even where the PC can play it. Only that switch is turned on:
+# the player still asks the browser whether Dolby Vision works before using it.
+_ENABLE_DV_JS = r"""(function(){try{
+if(!/(^|\.)netflix\.com$/.test(location.hostname))return;
+var n=window.netflix=window.netflix||{},v=n.reactContext;
+Object.defineProperty(n,'reactContext',{configurable:true,enumerable:true,
+get:function(){return v},
+set:function(x){v=x;try{x.models.playerModel.data.config.core.initParams.enableDV=true}catch(e){}}});
+}catch(e){}})();"""
+
+
+def _enable_dolby_vision(window):
+    """Run _ENABLE_DV_JS ahead of the page's own scripts in every document from now on
+    (each title is a new document). Without it titles play in HDR10, so failing is fine."""
+    try:
+        from System import Action
+        window.events.loaded.wait(30)
+        form = window.native
+        view = getattr(form, 'webview', None) or form.browser.webview
+        form.Invoke(Action(
+            lambda: view.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(_ENABLE_DV_JS)))
+    except Exception as exc:
+        sys.stderr.write('Dolby Vision switch failed: %s\n' % exc)
+
+
 def on_start(window):
     if _offscreen:
         # pywebview re-applies WS_EX_NOACTIVATE on every activation while focus is False;
         # from here on _set_taskbar decides it
         window.events.shown.wait(15)
         window.focus = True
+    threading.Thread(target=_enable_dolby_vision, args=(window,), daemon=True).start()
     threading.Thread(target=injector, args=(window,), daemon=True).start()
     threading.Thread(target=_back_hook_thread, daemon=True).start()
     threading.Thread(target=_nav_handler, args=(window,), daemon=True).start()
